@@ -12,6 +12,8 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use transcribe_cpp::{Model, RunOptions, Session, SessionOptions};
 
 use crate::config::{Config, tilde};
@@ -23,6 +25,10 @@ const MAX_AUDIO_SECONDS: usize = 15 * 60;
 // Checking the router can run subprocesses, so one answer serves a burst of connections.
 const ROUTER_CHECK_TTL: Duration = Duration::from_secs(5);
 const ROUTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+// Each connection waiting on a router check holds a file descriptor; past this many, new
+// ones are dropped at once so a stalled check can't use up the descriptors that
+// transcription needs for temp files and ffmpeg pipes.
+const MAX_WAITING: usize = 64;
 const SAMPLE_RATE: usize = 16_000;
 
 struct AppState {
@@ -75,28 +81,46 @@ pub fn run(config: Config) -> Result<(), String> {
             Some(_) => log::info!("serving {} on http://{} (home network only)", state.model_id, config.listen),
             None => log::warn!("serving {} on http://{} on every network", state.model_id, config.listen),
         }
-        axum::serve(Gate { listener, home, last_router_check: None }, app).await.map_err(|e| e.to_string())
+        axum::serve(Gate { listener, home, router_check: None, waiting: JoinSet::new() }, app)
+            .await
+            .map_err(|e| e.to_string())
     })
 }
+
+/// A router check's answer once it is done: (when it finished, is home).
+type RouterCheck = watch::Receiver<Option<(Instant, bool)>>;
 
 /// Drops connections the home-network check refuses, before any HTTP is read.
 struct Gate {
     listener: TcpListener,
     home: Option<HomeNetwork>,
-    last_router_check: Option<(Instant, bool)>,
+    /// The latest router check.
+    router_check: Option<RouterCheck>,
+    /// LAN connections waiting on a router check, so a slow check holds up only them.
+    waiting: JoinSet<(TcpStream, SocketAddr, bool)>,
 }
 
 impl Gate {
-    async fn is_home(&mut self, home: HomeNetwork) -> bool {
-        if let Some((at, result)) = self.last_router_check
-            && at.elapsed() < ROUTER_CHECK_TTL
-        {
-            return result;
+    /// The router check to go by: the latest one if fresh or still running, else a new one.
+    fn router_check(&mut self, home: HomeNetwork) -> RouterCheck {
+        if let Some(result) = &self.router_check {
+            let current = match *result.borrow() {
+                Some((finished, _)) => finished.elapsed() < ROUTER_CHECK_TTL,
+                // Never a second check while one runs: a hung arp would leave a blocking-pool
+                // thread behind each time, and transcription shares that pool.
+                None => true,
+            };
+            if current {
+                return result.clone();
+            }
         }
-        let lookup = tokio::task::spawn_blocking(move || home.is_current());
-        let result = matches!(tokio::time::timeout(ROUTER_CHECK_TIMEOUT, lookup).await, Ok(Ok(true)));
-        self.last_router_check = Some((Instant::now(), result));
-        result
+        let (tx, rx) = watch::channel(None);
+        tokio::task::spawn_blocking(move || {
+            let is_home = home.is_current();
+            let _ = tx.send(Some((Instant::now(), is_home)));
+        });
+        self.router_check = Some(rx.clone());
+        rx
     }
 }
 
@@ -106,13 +130,39 @@ impl axum::serve::Listener for Gate {
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         loop {
-            let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
-            let Some(home) = self.home else { return (stream, peer) };
-            let Ok(local) = stream.local_addr() else { continue };
-            let allowed = match home.judge(peer.ip(), local.ip()) {
-                Verdict::Allow => true,
-                Verdict::AllowIfHome => self.is_home(home).await,
-                Verdict::Refuse => false,
+            let (stream, peer, allowed) = tokio::select! {
+                (stream, peer) = axum::serve::Listener::accept(&mut self.listener) => {
+                    let Some(home) = self.home else { return (stream, peer) };
+                    let Ok(local) = stream.local_addr() else { continue };
+                    let allowed = match home.judge(peer.ip(), local.ip()) {
+                        Verdict::Allow => true,
+                        Verdict::Refuse => false,
+                        Verdict::AllowIfHome => {
+                            let mut check = self.router_check(home);
+                            let known = *check.borrow();
+                            match known {
+                                Some((_, is_home)) => is_home,
+                                None if self.waiting.len() >= MAX_WAITING => {
+                                    log::warn!("{peer} refused: {MAX_WAITING} connections already wait on the router check");
+                                    continue;
+                                }
+                                None => {
+                                    // A timeout refuses only this connection; the check runs on,
+                                    // and its real answer is the one cached for the next.
+                                    self.waiting.spawn(async move {
+                                        let answer =
+                                            tokio::time::timeout(ROUTER_CHECK_TIMEOUT, check.wait_for(Option::is_some)).await;
+                                        let is_home = matches!(answer, Ok(Ok(r)) if matches!(*r, Some((_, true))));
+                                        (stream, peer, is_home)
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    (stream, peer, allowed)
+                }
+                Some(Ok(waited)) = self.waiting.join_next() => waited,
             };
             if allowed {
                 return (stream, peer);
