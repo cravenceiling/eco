@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use transcribe_cpp::{Model, RunOptions, Session};
+use transcribe_cpp::{CancelToken, Model, RunOptions, Session};
 
 use crate::config::{Config, tilde};
 use crate::network::{HomeNetwork, Verdict};
@@ -183,13 +183,37 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
     let (text, language) = if pcm.is_empty() {
         (String::new(), None)
     } else {
+        // axum drops this future when the client disconnects, but the blocking task
+        // still waits for the session and runs the clip. The token is per request so
+        // a drop can only stop its own run, never another one. Parakeet models without a
+        // VAD head check it only when a run starts, so a run in progress goes to the end.
+        let token = CancelToken::new();
+        let _cancel_on_drop = CancelOnDrop(token.clone());
         let run = tokio::task::spawn_blocking(move || {
             let mut session = state.session.lock().unwrap_or_else(PoisonError::into_inner);
-            session.run(&pcm, &RunOptions::default()).map(|t| (t.text.trim().to_owned(), t.language))
+            if token.is_cancelled() {
+                log::info!("client left while queued; skipped {duration:.1}s of audio");
+                return None;
+            }
+            let run_started = Instant::now();
+            session.set_cancel_token(&token);
+            let result = session.run(&pcm, &RunOptions::default());
+            session.clear_cancel_token();
+            if let Err(transcribe_cpp::Error::Aborted { .. }) = result {
+                log::info!(
+                    "client left; stopped {duration:.1}s of audio after {:.2}s",
+                    run_started.elapsed().as_secs_f64()
+                );
+            }
+            Some(result.map(|t| (t.text.trim().to_owned(), t.language)))
         });
+        // None only comes back after the client left, and then nothing awaits it.
         match run.await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Transcription failed: {e}")),
+            Ok(None) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+            Ok(Some(Ok(result))) => result,
+            Ok(Some(Err(e))) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Transcription failed: {e}"));
+            }
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Transcription crashed: {e}")),
         }
     };
@@ -202,6 +226,16 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
                 .into_response()
         }
         _ => Json(json!({ "text": text })).into_response(),
+    }
+}
+
+/// Cancels a request's transcription when the handler future is dropped. After the
+/// run returns the session no longer holds the token, so a late cancel is a no-op.
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
