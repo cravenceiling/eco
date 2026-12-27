@@ -167,11 +167,11 @@ mod platform {
         value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
     }
 
-    pub fn install(exe: &Path, config: &Path) -> Result<(), String> {
-        let log = log_path();
-        std::fs::create_dir_all(log.parent().unwrap()).map_err(|e| format!("{}: {e}", tilde(&log)))?;
-        let [exe, config, log] = [exe, config, &log].map(|p| xml_escape(&p.to_string_lossy()));
-        let plist = format!(
+    fn plist(exe: &Path, config: &Path, log: &Path) -> String {
+        let [exe, config, log] = [exe, config, log].map(|p| xml_escape(&p.to_string_lossy()));
+        // launchd's default soft limit of 256 open files lets ~250 idle connections block every
+        // new one. The hard limit is already unlimited, so only the soft one is raised.
+        format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -181,12 +181,19 @@ mod platform {
   <array><string>{exe}</string><string>serve</string><string>--config</string><string>{config}</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>4096</integer></dict>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
 </plist>
 "#
-        );
+        )
+    }
+
+    pub fn install(exe: &Path, config: &Path) -> Result<(), String> {
+        let log = log_path();
+        std::fs::create_dir_all(log.parent().unwrap()).map_err(|e| format!("{}: {e}", tilde(&log)))?;
+        let plist = plist(exe, config, &log);
         let path = plist_path();
         write_file(&path, &plist)?;
 
@@ -231,6 +238,27 @@ mod platform {
             None => State::Stopped,
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn plist_parses_and_raises_the_open_file_limit() {
+            let dir = std::env::temp_dir().join(format!("eco-plist-test-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("eco.plist");
+            let plist = plist(Path::new("/opt/a & b/eco"), Path::new("/Users/x/<eco>.toml"), Path::new("/tmp/eco.log"));
+            std::fs::write(&file, &plist).unwrap();
+            let lint = Command::new("plutil").arg("-lint").arg(&file).output().unwrap();
+            let json = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&file).output().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(lint.status.success(), "{}", String::from_utf8_lossy(&lint.stdout));
+            let json = String::from_utf8(json.stdout).unwrap();
+            assert!(json.contains(r#""SoftResourceLimits":{"NumberOfFiles":4096}"#), "{json}");
+            assert!(!json.contains("HardResourceLimits"), "{json}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -254,15 +282,20 @@ mod platform {
         format!("\"{escaped}\"")
     }
 
-    pub fn install(exe: &Path, config: &Path) -> Result<(), String> {
-        let unit = format!(
+    fn unit(exe: &Path, config: &Path) -> String {
+        // systemd's default soft limit is 1024 open files, which idle connections can use up.
+        // 524288 is its default hard limit; a single value would lower the hard limit to 4096.
+        format!(
             "[Unit]\nDescription=eco speech-to-text server\nAfter=network-online.target\n\n\
-             [Service]\nExecStart={} serve --config {}\nRestart=always\nRestartSec=2\n\n\
+             [Service]\nExecStart={} serve --config {}\nRestart=always\nRestartSec=2\nLimitNOFILE=4096:524288\n\n\
              [Install]\nWantedBy=default.target\n",
             systemd_quote(&exe.to_string_lossy()),
             systemd_quote(&config.to_string_lossy()),
-        );
-        write_file(&unit_path(), &unit)?;
+        )
+    }
+
+    pub fn install(exe: &Path, config: &Path) -> Result<(), String> {
+        write_file(&unit_path(), &unit(exe, config))?;
         run("systemctl", &["--user", "daemon-reload"])?;
         run("systemctl", &["--user", "enable", UNIT])?;
         run("systemctl", &["--user", "restart", UNIT]).map(drop)
@@ -292,6 +325,21 @@ mod platform {
         match pid {
             Some(pid) if pid != 0 => State::Running(pid),
             _ => State::Stopped,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unit_raises_the_open_file_limit() {
+            let unit = unit(Path::new("/opt/eco"), Path::new("/home/x/eco.toml"));
+            let service = unit.split("[Service]\n").nth(1).unwrap().split("\n\n").next().unwrap();
+            assert_eq!(
+                service,
+                "ExecStart=\"/opt/eco\" serve --config \"/home/x/eco.toml\"\nRestart=always\nRestartSec=2\nLimitNOFILE=4096:524288"
+            );
         }
     }
 }

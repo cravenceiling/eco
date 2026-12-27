@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use transcribe_cpp::{CancelToken, Model, RunOptions, Session};
+use transcribe_cpp::{CancelToken, Model, RunOptions, Session, SessionOptions};
 
 use crate::config::{Config, tilde};
 use crate::network::{HomeNetwork, Verdict};
@@ -44,11 +44,19 @@ pub fn run(config: Config) -> Result<(), String> {
     let home = config.home_network;
     let ffmpeg = config.ffmpeg()?;
     let model = Model::load(&config.model).map_err(|e| format!("Could not load {}: {e}", tilde(&config.model)))?;
+    // On a GPU backend the decoder still runs on the CPU as one tiny graph per token, and a
+    // thread pool makes every step wait for its slowest thread. The CPU backend keeps the pool
+    // because its encoder runs on those threads.
+    let session = if model.backend().eq_ignore_ascii_case("cpu") {
+        model.session()
+    } else {
+        model.session_with(&SessionOptions { n_threads: 1, ..Default::default() })
+    };
     let state = Arc::new(AppState {
         token: config.token,
         model_id: config.model.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         ffmpeg,
-        session: Mutex::new(model.session().map_err(|e| e.to_string())?),
+        session: Mutex::new(session.map_err(|e| e.to_string())?),
     });
 
     let app = Router::new()
