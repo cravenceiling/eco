@@ -25,6 +25,10 @@ const MAX_AUDIO_SECONDS: usize = 15 * 60;
 // Checking the router can run subprocesses, so one answer serves a burst of connections.
 const ROUTER_CHECK_TTL: Duration = Duration::from_secs(5);
 const ROUTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+// Each connection waiting on a router check holds a file descriptor; past this many, new
+// ones are dropped at once so a stalled check can't use up the descriptors that
+// transcription needs for temp files and ffmpeg pipes.
+const MAX_WAITING: usize = 64;
 const SAMPLE_RATE: usize = 16_000;
 
 struct AppState {
@@ -82,8 +86,8 @@ type RouterCheck = watch::Receiver<Option<(Instant, bool)>>;
 struct Gate {
     listener: TcpListener,
     home: Option<HomeNetwork>,
-    /// The latest router check and when it started.
-    router_check: Option<(Instant, RouterCheck)>,
+    /// The latest router check.
+    router_check: Option<RouterCheck>,
     /// LAN connections waiting on a router check, so a slow check holds up only them.
     waiting: JoinSet<(TcpStream, SocketAddr, bool)>,
 }
@@ -91,11 +95,12 @@ struct Gate {
 impl Gate {
     /// The router check to go by: the latest one if fresh or still running, else a new one.
     fn router_check(&mut self, home: HomeNetwork) -> RouterCheck {
-        if let Some((started, result)) = &self.router_check {
+        if let Some(result) = &self.router_check {
             let current = match *result.borrow() {
                 Some((finished, _)) => finished.elapsed() < ROUTER_CHECK_TTL,
-                // A check still running after this long is started over, as a timed-out one was.
-                None => started.elapsed() < ROUTER_CHECK_TTL,
+                // Never a second check while one runs: a hung arp would leave a blocking-pool
+                // thread behind each time, and transcription shares that pool.
+                None => true,
             };
             if current {
                 return result.clone();
@@ -106,7 +111,7 @@ impl Gate {
             let is_home = home.is_current();
             let _ = tx.send(Some((Instant::now(), is_home)));
         });
-        self.router_check = Some((Instant::now(), rx.clone()));
+        self.router_check = Some(rx.clone());
         rx
     }
 }
@@ -129,6 +134,10 @@ impl axum::serve::Listener for Gate {
                             let known = *check.borrow();
                             match known {
                                 Some((_, is_home)) => is_home,
+                                None if self.waiting.len() >= MAX_WAITING => {
+                                    log::warn!("{peer} refused: {MAX_WAITING} connections already wait on the router check");
+                                    continue;
+                                }
                                 None => {
                                     // A timeout refuses only this connection; the check runs on,
                                     // and its real answer is the one cached for the next.
