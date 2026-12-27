@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +25,19 @@ const MAX_AUDIO_SECONDS: usize = 15 * 60;
 const ROUTER_CHECK_TTL: Duration = Duration::from_secs(5);
 const ROUTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const SAMPLE_RATE: usize = 16_000;
+// Parakeet without a VAD head runs offline audio as one pass with full attention, so encoder
+// time grows with the square of the length. Longer audio is transcribed in pieces of at most
+// this length; shorter audio goes to the model untouched.
+const PIECE_SECONDS: usize = 60;
+// A cut lands in the middle of the quietest stretch of this length. Energy is summed per hop.
+const CUT_WINDOW_MS: usize = 300;
+const HOP_MS: usize = 10;
+const HOP: usize = SAMPLE_RATE * HOP_MS / 1000;
+// In fast speech with no pause to cut at, a piece can start mid-word and the decoder can stay
+// on blanks for tens of seconds, or for the whole piece. A piece whose first word comes later
+// than this after its first sound is decoded again joined to the piece before it, so the
+// decoder crosses the cut already running.
+const LATE_FIRST_WORD_MS: i64 = 3000;
 
 struct AppState {
     token: String,
@@ -185,7 +199,7 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
     } else {
         let run = tokio::task::spawn_blocking(move || {
             let mut session = state.session.lock().unwrap_or_else(PoisonError::into_inner);
-            session.run(&pcm, &RunOptions::default()).map(|t| (t.text.trim().to_owned(), t.language))
+            transcribe_pieces(&mut session, &pcm)
         });
         match run.await {
             Ok(Ok(result)) => result,
@@ -203,6 +217,65 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
         }
         _ => Json(json!({ "text": text })).into_response(),
     }
+}
+
+/// Transcribes `pcm` piece by piece and joins the texts. When a late piece can't be joined to
+/// the one before it within two pieces' length, the whole clip is transcribed in one pass.
+fn transcribe_pieces(session: &mut Session, pcm: &[f32]) -> Result<(String, Option<String>), transcribe_cpp::Error> {
+    let options = RunOptions::default();
+    let energy: Vec<f32> = pcm.chunks(HOP).map(|hop| hop.iter().map(|x| x * x).sum()).collect();
+    // A hop this loud counts as sound. Silence, which rightly yields no words, sits far below a
+    // tenth of the median hop of any clip that holds speech.
+    let mut sorted = energy.clone();
+    let floor = *sorted.select_nth_unstable_by(energy.len() / 2, f32::total_cmp).1 / 10.0;
+    // (first sample, text) of each decoded span.
+    let mut spans: Vec<(usize, String)> = Vec::new();
+    let mut language = None;
+    for piece in pieces(&energy, pcm.len()) {
+        let transcript = session.run(&pcm[piece.clone()], &options)?;
+        language = language.or(transcript.language);
+        let hops = piece.start / HOP..piece.end.div_ceil(HOP);
+        let sound_ms = energy[hops].iter().position(|&e| e >= floor).map(|hop| (hop * HOP_MS) as i64);
+        let late = match (sound_ms, transcript.words.first()) {
+            (None, _) => false,
+            (Some(sound_ms), Some(word)) => word.t0_ms > sound_ms + LATE_FIRST_WORD_MS,
+            (Some(_), None) => transcript.text.trim().is_empty(),
+        };
+        match spans.last_mut() {
+            Some((start, text)) if late => {
+                if piece.end - *start > 2 * PIECE_SECONDS * SAMPLE_RATE {
+                    let whole = session.run(pcm, &options)?;
+                    return Ok((whole.text.trim().to_owned(), whole.language));
+                }
+                *text = session.run(&pcm[*start..piece.end], &options)?.text.trim().to_owned();
+            }
+            _ => spans.push((piece.start, transcript.text.trim().to_owned())),
+        }
+    }
+    let texts: Vec<&str> = spans.iter().map(|(_, text)| text.as_str()).filter(|text| !text.is_empty()).collect();
+    Ok((texts.join(" "), language))
+}
+
+/// Splits audio of `len` samples, given its per-hop `energy`, into pieces of at most
+/// `PIECE_SECONDS`. Each cut goes in the quietest `CUT_WINDOW_MS` of the second half of the
+/// piece, so it falls in a pause between words wherever the speaker leaves one, and no piece is
+/// shorter than half the limit except the last.
+fn pieces(energy: &[f32], len: usize) -> Vec<Range<usize>> {
+    const MAX: usize = PIECE_SECONDS * SAMPLE_RATE;
+    const WINDOW: usize = CUT_WINDOW_MS / HOP_MS;
+    let mut out = Vec::new();
+    let mut start = 0;
+    while len - start > MAX {
+        let first = (start + MAX / 2) / HOP;
+        let quietest = (first..(start + MAX) / HOP - WINDOW)
+            .min_by(|&a, &b| energy[a..a + WINDOW].iter().sum::<f32>().total_cmp(&energy[b..b + WINDOW].iter().sum()))
+            .unwrap_or(first);
+        let cut = (quietest + WINDOW / 2) * HOP;
+        out.push(start..cut);
+        start = cut;
+    }
+    out.push(start..len);
+    out
 }
 
 /// Decodes any container ffmpeg understands into 16 kHz mono f32 PCM, up to
@@ -241,4 +314,30 @@ async fn decode_to_pcm(ffmpeg: &Path, audio: &[u8]) -> Result<Vec<f32>, String> 
     }
     let (samples, _) = output.stdout.as_chunks::<4>();
     Ok(samples.iter().map(|b| f32::from_le_bytes(*b)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuts_long_audio_at_the_quietest_point_in_each_second_half() {
+        let seconds = |s: f64| (s * SAMPLE_RATE as f64) as usize;
+        // 130 s of loud signal with a soft dip at 40 s, a silent gap at 50 s and one at 95 s.
+        // The dip at 20 s is quieter still but lies in the first half of the first piece.
+        let mut pcm = vec![0.5f32; seconds(130.0)];
+        pcm[seconds(20.0)..seconds(20.3)].fill(0.0);
+        pcm[seconds(40.0)..seconds(40.3)].fill(0.1);
+        pcm[seconds(50.0)..seconds(50.3)].fill(0.0);
+        pcm[seconds(95.0)..seconds(95.3)].fill(0.0);
+        let energy: Vec<f32> = pcm.chunks(HOP).map(|hop| hop.iter().map(|x| x * x).sum()).collect();
+        assert_eq!(
+            pieces(&energy, pcm.len()),
+            [0..seconds(50.15), seconds(50.15)..seconds(95.15), seconds(95.15)..seconds(130.0)]
+        );
+
+        // A minute or less is one piece, whatever it holds.
+        let minute = 0..seconds(60.0);
+        assert_eq!(pieces(&energy[..minute.end / HOP], minute.end), [minute]);
+    }
 }
