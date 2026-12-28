@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use transcribe_cpp::{Model, RunOptions, Session};
+use transcribe_cpp::{Model, RunOptions, Session, Transcript};
 
 use crate::config::{Config, tilde};
 use crate::network::{HomeNetwork, Verdict};
@@ -26,18 +26,27 @@ const ROUTER_CHECK_TTL: Duration = Duration::from_secs(5);
 const ROUTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const SAMPLE_RATE: usize = 16_000;
 // Parakeet without a VAD head runs offline audio as one pass with full attention, so encoder
-// time grows with the square of the length. Longer audio is transcribed in pieces of at most
-// this length; shorter audio goes to the model untouched.
-const PIECE_SECONDS: usize = 60;
+// time grows with the square of the length. Audio longer than CHUNK_ABOVE_SECONDS is
+// transcribed in pieces of at most PIECE_SECONDS; shorter audio goes to the model untouched.
+// Under five minutes, pieces saved at most 3 s in testing, less than a stall's fallback costs.
+const CHUNK_ABOVE_SECONDS: usize = 300;
+const PIECE_SECONDS: usize = 120;
 // A cut lands in the middle of the quietest stretch of this length. Energy is summed per hop.
 const CUT_WINDOW_MS: usize = 300;
 const HOP_MS: usize = 10;
 const HOP: usize = SAMPLE_RATE * HOP_MS / 1000;
+// A hop counts as sound when it is louder than the floor and within the range of the clip's
+// loud hops (its 99th percentile). The floor keeps digital silence and a quiet room from
+// counting as sound; the range does the same for room noise under louder speech.
+const SOUND_FLOOR_DBFS: f32 = -50.0;
+const SOUND_RANGE_DB: f32 = 20.0;
 // In fast speech with no pause to cut at, a piece can start mid-word and the decoder can stay
-// on blanks for tens of seconds, or for the whole piece. A piece whose first word comes later
-// than this after its first sound is decoded again joined to the piece before it, so the
-// decoder crosses the cut already running.
-const LATE_FIRST_WORD_MS: i64 = 3000;
+// on blanks for tens of seconds, and a piece can skip seconds of speech in its middle. A run
+// that passes more than this much sound without a word has stalled.
+const STALL_SOUND_MS: usize = 3000;
+// A cut with no sound for this many hops before or after it sits in a pause, where a new
+// sentence may well start.
+const PAUSE_HOPS: usize = 50;
 
 struct AppState {
     token: String,
@@ -198,8 +207,10 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
         (String::new(), None)
     } else {
         let run = tokio::task::spawn_blocking(move || {
-            let mut session = state.session.lock().unwrap_or_else(PoisonError::into_inner);
-            transcribe_pieces(&mut session, &pcm)
+            // Locked per run, so short requests can go between the pieces of a long one.
+            transcribe_pieces(&pcm, |audio| {
+                state.session.lock().unwrap_or_else(PoisonError::into_inner).run(audio, &RunOptions::default())
+            })
         });
         match run.await {
             Ok(Ok(result)) => result,
@@ -219,41 +230,100 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
     }
 }
 
-/// Transcribes `pcm` piece by piece and joins the texts. When a late piece can't be joined to
-/// the one before it within two pieces' length, the whole clip is transcribed in one pass.
-fn transcribe_pieces(session: &mut Session, pcm: &[f32]) -> Result<(String, Option<String>), transcribe_cpp::Error> {
-    let options = RunOptions::default();
+/// Transcribes `pcm` with `run`, in pieces when it is long, and joins the texts. A piece the
+/// decoder stalls on is decoded again joined to the span before it. When there is no span
+/// before it, the join would be longer than two pieces or half the clip, or the join stalls
+/// too, the whole clip is decoded in one pass.
+fn transcribe_pieces(
+    pcm: &[f32],
+    mut run: impl FnMut(&[f32]) -> Result<Transcript, transcribe_cpp::Error>,
+) -> Result<(String, Option<String>), transcribe_cpp::Error> {
+    if pcm.len() <= CHUNK_ABOVE_SECONDS * SAMPLE_RATE {
+        let transcript = run(pcm)?;
+        return Ok((transcript.text.trim().to_owned(), transcript.language));
+    }
     let energy: Vec<f32> = pcm.chunks(HOP).map(|hop| hop.iter().map(|x| x * x).sum()).collect();
-    // A hop this loud counts as sound. Silence, which rightly yields no words, sits far below a
-    // tenth of the median hop of any clip that holds speech.
-    let mut sorted = energy.clone();
-    let floor = *sorted.select_nth_unstable_by(energy.len() / 2, f32::total_cmp).1 / 10.0;
+    let sound = sound_hops(&energy);
     // (first sample, text) of each decoded span.
     let mut spans: Vec<(usize, String)> = Vec::new();
     let mut language = None;
     for piece in pieces(&energy, pcm.len()) {
-        let transcript = session.run(&pcm[piece.clone()], &options)?;
-        language = language.or(transcript.language);
-        let hops = piece.start / HOP..piece.end.div_ceil(HOP);
-        let sound_ms = energy[hops].iter().position(|&e| e >= floor).map(|hop| (hop * HOP_MS) as i64);
-        let late = match (sound_ms, transcript.words.first()) {
-            (None, _) => false,
-            (Some(sound_ms), Some(word)) => word.t0_ms > sound_ms + LATE_FIRST_WORD_MS,
-            (Some(_), None) => transcript.text.trim().is_empty(),
-        };
-        match spans.last_mut() {
-            Some((start, text)) if late => {
-                if piece.end - *start > 2 * PIECE_SECONDS * SAMPLE_RATE {
-                    let whole = session.run(pcm, &options)?;
-                    return Ok((whole.text.trim().to_owned(), whole.language));
-                }
-                *text = session.run(&pcm[*start..piece.end], &options)?.text.trim().to_owned();
+        let transcript = run(&pcm[piece.clone()])?;
+        language = language.or_else(|| transcript.language.clone());
+        if !stalled(&sound, piece.clone(), &transcript) {
+            spans.push((piece.start, transcript.text.trim().to_owned()));
+            continue;
+        }
+        // A join over half the clip costs about as much as the pass over all of it.
+        if let Some((start, text)) = spans.last_mut()
+            && piece.end - *start <= (2 * PIECE_SECONDS * SAMPLE_RATE).min(pcm.len() / 2)
+        {
+            let joined = run(&pcm[*start..piece.end])?;
+            if !stalled(&sound, *start..piece.end, &joined) {
+                *text = joined.text.trim().to_owned();
+                continue;
             }
-            _ => spans.push((piece.start, transcript.text.trim().to_owned())),
+        }
+        let whole = run(pcm)?;
+        return Ok((whole.text.trim().to_owned(), whole.language));
+    }
+    Ok((join_spans(&spans, &sound), language))
+}
+
+/// Joins span texts with a space. A cut inside a sentence makes the text after it start with a
+/// capital; when the text before the cut doesn't end a sentence and the cut isn't in a pause,
+/// a first word of one capital and then only lowercase letters is lowercased ("I" and "I'm"
+/// keep theirs).
+fn join_spans(spans: &[(usize, String)], sound: &[bool]) -> String {
+    let mut out = String::new();
+    for (start, text) in spans.iter().filter(|(_, text)| !text.is_empty()) {
+        let hop = start / HOP;
+        let before = &sound[hop.saturating_sub(PAUSE_HOPS)..hop.min(sound.len())];
+        let after = &sound[hop.min(sound.len())..(hop + PAUSE_HOPS).min(sound.len())];
+        let in_pause = !before.contains(&true) || !after.contains(&true);
+        let word = text.split(|c: char| !c.is_alphanumeric() && c != '\'').next().unwrap_or("");
+        let mid_sentence = !out.is_empty() && !out.ends_with(['.', '?', '!']) && !in_pause;
+        let mut letters = word.chars();
+        let capitalised = letters.next().is_some_and(char::is_uppercase)
+            && !letters.as_str().is_empty()
+            && letters.all(char::is_lowercase);
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = text.chars();
+        if mid_sentence
+            && capitalised
+            && let Some(first) = chars.next()
+        {
+            out.extend(first.to_lowercase());
+            out.push_str(chars.as_str());
+        } else {
+            out.push_str(text);
         }
     }
-    let texts: Vec<&str> = spans.iter().map(|(_, text)| text.as_str()).filter(|text| !text.is_empty()).collect();
-    Ok((texts.join(" "), language))
+    out
+}
+
+/// Marks each hop of `energy` that counts as sound.
+fn sound_hops(energy: &[f32]) -> Vec<bool> {
+    let mut sorted = energy.to_vec();
+    let loud = *sorted.select_nth_unstable_by(energy.len() * 99 / 100, f32::total_cmp).1;
+    let floor = HOP as f32 * 10f32.powf(SOUND_FLOOR_DBFS / 10.0);
+    let threshold = floor.max(loud * 10f32.powf(-SOUND_RANGE_DB / 10.0));
+    energy.iter().map(|&e| e > threshold).collect()
+}
+
+/// Whether a run over the samples `span` passed more than `STALL_SOUND_MS` of sound without a
+/// word: before its first word, between two words or after its last. Text without word times
+/// can't be judged and counts as fine.
+fn stalled(sound: &[bool], span: Range<usize>, transcript: &Transcript) -> bool {
+    if transcript.words.is_empty() && !transcript.text.trim().is_empty() {
+        return false;
+    }
+    let hop = |ms: i64| (span.start + ms.max(0) as usize * SAMPLE_RATE / 1000).min(span.end) / HOP;
+    let starts = transcript.words.iter().map(|word| hop(word.t0_ms)).chain([span.end / HOP]);
+    let ends = [span.start / HOP].into_iter().chain(transcript.words.iter().map(|word| hop(word.t1_ms)));
+    ends.zip(starts).any(|(from, to)| sound[from.min(to)..to].iter().filter(|&&s| s).count() * HOP_MS > STALL_SOUND_MS)
 }
 
 /// Splits audio of `len` samples, given its per-hop `energy`, into pieces of at most
@@ -319,25 +389,184 @@ async fn decode_to_pcm(ffmpeg: &Path, audio: &[u8]) -> Result<Vec<f32>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transcribe_cpp::Word;
+
+    fn seconds(s: f64) -> usize {
+        (s * SAMPLE_RATE as f64) as usize
+    }
+
+    fn energy(pcm: &[f32]) -> Vec<f32> {
+        pcm.chunks(HOP).map(|hop| hop.iter().map(|x| x * x).sum()).collect()
+    }
+
+    fn word(t0: f64, t1: f64) -> Word {
+        Word { t0_ms: (t0 * 1000.0) as i64, t1_ms: (t1 * 1000.0) as i64, text: "word".into(), ..Default::default() }
+    }
+
+    fn transcript(text: &str, words: Vec<Word>) -> Transcript {
+        Transcript { text: text.into(), words, ..Default::default() }
+    }
+
+    #[test]
+    fn silence_and_quiet_rooms_are_not_sound() {
+        let zeros = vec![0.0f32; seconds(10.0)];
+        assert!(!sound_hops(&energy(&zeros)).contains(&true));
+
+        // -60 dBFS everywhere sits under the -50 dBFS floor.
+        let hum = vec![0.001f32; seconds(10.0)];
+        assert!(!sound_hops(&energy(&hum)).contains(&true));
+
+        // A room at -40 dBFS clears the floor but sits 30 dB under speech at -10 dBFS.
+        let mut room = vec![0.01f32; seconds(10.0)];
+        room[seconds(2.0)..seconds(4.0)].fill(0.3);
+        let sound = sound_hops(&energy(&room));
+        assert_eq!(sound.iter().filter(|&&s| s).count(), 200);
+        assert!(sound[200..400].iter().all(|&s| s));
+    }
+
+    #[test]
+    fn a_run_stalls_when_it_passes_three_seconds_of_sound_without_a_word() {
+        let loud = vec![true; 2000];
+        let quiet = vec![false; 2000];
+        let span = 0..seconds(20.0);
+        let every_two_seconds = (0..10).map(|i| word(2.0 * i as f64, 2.0 * i as f64 + 0.5)).collect();
+        assert!(!stalled(&loud, span.clone(), &transcript("ok", every_two_seconds)));
+        // 9.5 s of sound between two words.
+        assert!(stalled(&loud, span.clone(), &transcript("ok", vec![word(0.0, 0.5), word(10.0, 19.5)])));
+        // 4 s of sound before the first word, or after the last.
+        assert!(stalled(&loud, span.clone(), &transcript("ok", vec![word(4.0, 20.0)])));
+        assert!(stalled(&loud, span.clone(), &transcript("ok", vec![word(0.0, 16.0)])));
+        assert!(stalled(&loud, span.clone(), &transcript("", vec![])));
+        // Silence yields no words and is no stall; text without word times can't be judged.
+        assert!(!stalled(&quiet, span.clone(), &transcript("", vec![])));
+        assert!(!stalled(&loud, span, &transcript("ok", vec![])));
+    }
+
+    #[test]
+    fn a_cut_inside_a_sentence_loses_its_capital() {
+        let sound = vec![true; 2000];
+        let join = |texts: [&str; 2], sound: &[bool]| {
+            join_spans(&[(0, texts[0].to_owned()), (seconds(10.0), texts[1].to_owned())], sound)
+        };
+        assert_eq!(join(["We drove to the", "Market at noon."], &sound), "We drove to the market at noon.");
+        assert_eq!(join(["We drove home.", "Then we ate."], &sound), "We drove home. Then we ate.");
+        assert_eq!(join(["We drove to the", "I think."], &sound), "We drove to the I think.");
+        assert_eq!(join(["We drove to the", "NASA site."], &sound), "We drove to the NASA site.");
+        assert_eq!(join(["We drove to the", ""], &sound), "We drove to the");
+        // A cut in a pause may well start a new sentence.
+        let mut paused = sound.clone();
+        paused[1000..1050].fill(false);
+        assert_eq!(join(["We drove to the", "Market at noon."], &paused), "We drove to the Market at noon.");
+    }
 
     #[test]
     fn cuts_long_audio_at_the_quietest_point_in_each_second_half() {
-        let seconds = |s: f64| (s * SAMPLE_RATE as f64) as usize;
-        // 130 s of loud signal with a soft dip at 40 s, a silent gap at 50 s and one at 95 s.
-        // The dip at 20 s is quieter still but lies in the first half of the first piece.
-        let mut pcm = vec![0.5f32; seconds(130.0)];
-        pcm[seconds(20.0)..seconds(20.3)].fill(0.0);
-        pcm[seconds(40.0)..seconds(40.3)].fill(0.1);
-        pcm[seconds(50.0)..seconds(50.3)].fill(0.0);
-        pcm[seconds(95.0)..seconds(95.3)].fill(0.0);
-        let energy: Vec<f32> = pcm.chunks(HOP).map(|hop| hop.iter().map(|x| x * x).sum()).collect();
+        // 260 s of loud signal with a soft dip at 80 s, a silent gap at 100 s and one at 190 s.
+        // The dip at 40 s is quieter still but lies in the first half of the first piece.
+        let mut pcm = vec![0.5f32; seconds(260.0)];
+        pcm[seconds(40.0)..seconds(40.3)].fill(0.0);
+        pcm[seconds(80.0)..seconds(80.3)].fill(0.1);
+        pcm[seconds(100.0)..seconds(100.3)].fill(0.0);
+        pcm[seconds(190.0)..seconds(190.3)].fill(0.0);
+        let energy = energy(&pcm);
         assert_eq!(
             pieces(&energy, pcm.len()),
-            [0..seconds(50.15), seconds(50.15)..seconds(95.15), seconds(95.15)..seconds(130.0)]
+            [0..seconds(100.15), seconds(100.15)..seconds(190.15), seconds(190.15)..seconds(260.0)]
         );
 
-        // A minute or less is one piece, whatever it holds.
-        let minute = 0..seconds(60.0);
-        assert_eq!(pieces(&energy[..minute.end / HOP], minute.end), [minute]);
+        // Two minutes or less is one piece, whatever it holds.
+        let two_minutes = 0..seconds(120.0);
+        assert_eq!(pieces(&energy[..two_minutes.end / HOP], two_minutes.end), [two_minutes]);
+    }
+
+    /// Runs `transcribe_pieces` with a decoder that writes one word per second of loud audio,
+    /// except in seconds `deaf` says it misses given the run's span in seconds. Returns the
+    /// text and the span of every run, in whole seconds; a run's text is its span.
+    fn transcribe_fake(pcm: &[f32], deaf: impl Fn(Range<usize>, usize) -> bool) -> (String, Vec<Range<usize>>) {
+        let mut runs = Vec::new();
+        let (text, _) = transcribe_pieces(pcm, |audio| {
+            let start = (audio.as_ptr() as usize - pcm.as_ptr() as usize) / size_of::<f32>();
+            let span = start / SAMPLE_RATE..(start + audio.len()).div_ceil(SAMPLE_RATE);
+            runs.push(span.clone());
+            let words = (span.clone())
+                .filter(|&s| s * SAMPLE_RATE + SAMPLE_RATE / 2 < pcm.len())
+                .filter(|&s| pcm[s * SAMPLE_RATE + SAMPLE_RATE / 2].abs() > 0.1 && !deaf(span.clone(), s))
+                .map(|s| word((s - span.start) as f64, (s - span.start) as f64 + 0.5))
+                .collect();
+            Ok(transcript(&format!("{}-{}", span.start, span.end), words))
+        })
+        .unwrap();
+        (text, runs)
+    }
+
+    #[test]
+    fn five_minutes_or_less_is_one_run() {
+        let pcm = vec![0.3f32; seconds(300.0)];
+        let (text, runs) = transcribe_fake(&pcm, |_, _| false);
+        assert_eq!(text, "0-300");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0], 0..300);
+    }
+
+    #[test]
+    fn silence_and_a_quiet_room_never_trigger_a_second_run() {
+        // 15 minutes of digital silence.
+        let zeros = vec![0.0f32; seconds(900.0)];
+        let (_, runs) = transcribe_fake(&zeros, |_, _| false);
+        assert_eq!(runs.len(), 14);
+        assert!(runs.windows(2).all(|w| w[0].end - 1 <= w[1].start && w[1].start < w[0].end));
+
+        // 15 minutes that are 80% a room at -40 dBFS, with 15 s of speech every 75 s.
+        let mut room = vec![0.01f32; seconds(900.0)];
+        for k in 0..12 {
+            room[seconds(75.0 * k as f64)..seconds(75.0 * k as f64 + 15.0)].fill(0.3);
+        }
+        let (_, runs) = transcribe_fake(&room, |_, _| false);
+        assert_eq!(runs.len(), 13);
+        assert!(runs.windows(2).all(|w| w[0].end - 1 <= w[1].start && w[1].start < w[0].end));
+    }
+
+    /// Loud audio of `len` seconds cut at 100.15 s, 210.15 s, 320.15 s and 430.15 s.
+    fn loud(len: f64) -> Vec<f32> {
+        let mut pcm = vec![0.3f32; seconds(len)];
+        for gap in [100.0, 210.0, 320.0, 430.0].into_iter().filter(|&gap| gap < len) {
+            pcm[seconds(gap)..seconds(gap + 0.3)].fill(0.0);
+        }
+        pcm
+    }
+
+    #[test]
+    fn a_stalled_piece_is_decoded_again_joined_to_the_one_before() {
+        // Started mid-word at 210 s, the decoder misses 212 s to 218 s.
+        let (text, runs) = transcribe_fake(&loud(500.0), |run, s| run.start == 210 && (212..218).contains(&s));
+        assert_eq!(text, "0-101 100-321 320-431 430-500");
+        assert_eq!(runs, [0..101, 100..211, 210..321, 100..321, 320..431, 430..500]);
+    }
+
+    #[test]
+    fn a_stall_a_join_cannot_fix_falls_back_to_one_pass_over_the_clip() {
+        // Only a pass from the start of the clip hears 212 s to 218 s.
+        let deaf_unless_whole = |run: Range<usize>, s| run != (0..500) && (212..218).contains(&s);
+        let (text, runs) = transcribe_fake(&loud(500.0), deaf_unless_whole);
+        assert_eq!(text, "0-500");
+        assert_eq!(runs, [0..101, 100..211, 210..321, 100..321, 0..500]);
+
+        // A stall in the first piece has no piece before it to join.
+        let (text, runs) = transcribe_fake(&loud(500.0), |run, s| run == (0..101) && (50..56).contains(&s));
+        assert_eq!(text, "0-500");
+        assert_eq!(runs, [0..101, 0..500]);
+
+        // In 400 s, a join from 100 s to 321 s would cover over half the clip.
+        let (text, runs) = transcribe_fake(&loud(400.0), |run, s| run.start == 210 && (212..218).contains(&s));
+        assert_eq!(text, "0-400");
+        assert_eq!(runs, [0..101, 100..211, 210..321, 0..400]);
+
+        // A second stall right after a join would make a join longer than two pieces.
+        let deaf = |run: Range<usize>, s| {
+            (run.start == 100 && (102..108).contains(&s)) || (run.start == 210 && (212..218).contains(&s))
+        };
+        let (text, runs) = transcribe_fake(&loud(500.0), deaf);
+        assert_eq!(text, "0-500");
+        assert_eq!(runs, [0..101, 100..211, 0..211, 210..321, 0..500]);
     }
 }
