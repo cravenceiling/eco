@@ -13,7 +13,9 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use transcribe_cpp::{Model, RunOptions, Session, Transcript};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use transcribe_cpp::{CancelToken, Model, RunOptions, Session, SessionOptions, Transcript};
 
 use crate::config::{Config, tilde};
 use crate::network::{HomeNetwork, Verdict};
@@ -24,6 +26,10 @@ const MAX_AUDIO_SECONDS: usize = 15 * 60;
 // Checking the router can run subprocesses, so one answer serves a burst of connections.
 const ROUTER_CHECK_TTL: Duration = Duration::from_secs(5);
 const ROUTER_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+// Each connection waiting on a router check holds a file descriptor; past this many, new
+// ones are dropped at once so a stalled check can't use up the descriptors that
+// transcription needs for temp files and ffmpeg pipes.
+const MAX_WAITING: usize = 64;
 const SAMPLE_RATE: usize = 16_000;
 // Parakeet without a VAD head runs offline audio as one pass with full attention, so encoder
 // time grows with the square of the length. Audio longer than CHUNK_ABOVE_SECONDS is
@@ -67,11 +73,19 @@ pub fn run(config: Config) -> Result<(), String> {
     let home = config.home_network;
     let ffmpeg = config.ffmpeg()?;
     let model = Model::load(&config.model).map_err(|e| format!("Could not load {}: {e}", tilde(&config.model)))?;
+    // On a GPU backend the decoder still runs on the CPU as one tiny graph per token, and a
+    // thread pool makes every step wait for its slowest thread. The CPU backend keeps the pool
+    // because its encoder runs on those threads.
+    let session = if model.backend().eq_ignore_ascii_case("cpu") {
+        model.session()
+    } else {
+        model.session_with(&SessionOptions { n_threads: 1, ..Default::default() })
+    };
     let state = Arc::new(AppState {
         token: config.token,
         model_id: config.model.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         ffmpeg,
-        session: Mutex::new(model.session().map_err(|e| e.to_string())?),
+        session: Mutex::new(session.map_err(|e| e.to_string())?),
     });
 
     let app = Router::new()
@@ -90,28 +104,46 @@ pub fn run(config: Config) -> Result<(), String> {
             Some(_) => log::info!("serving {} on http://{} (home network only)", state.model_id, config.listen),
             None => log::warn!("serving {} on http://{} on every network", state.model_id, config.listen),
         }
-        axum::serve(Gate { listener, home, last_router_check: None }, app).await.map_err(|e| e.to_string())
+        axum::serve(Gate { listener, home, router_check: None, waiting: JoinSet::new() }, app)
+            .await
+            .map_err(|e| e.to_string())
     })
 }
+
+/// A router check's answer once it is done: (when it finished, is home).
+type RouterCheck = watch::Receiver<Option<(Instant, bool)>>;
 
 /// Drops connections the home-network check refuses, before any HTTP is read.
 struct Gate {
     listener: TcpListener,
     home: Option<HomeNetwork>,
-    last_router_check: Option<(Instant, bool)>,
+    /// The latest router check.
+    router_check: Option<RouterCheck>,
+    /// LAN connections waiting on a router check, so a slow check holds up only them.
+    waiting: JoinSet<(TcpStream, SocketAddr, bool)>,
 }
 
 impl Gate {
-    async fn is_home(&mut self, home: HomeNetwork) -> bool {
-        if let Some((at, result)) = self.last_router_check
-            && at.elapsed() < ROUTER_CHECK_TTL
-        {
-            return result;
+    /// The router check to go by: the latest one if fresh or still running, else a new one.
+    fn router_check(&mut self, home: HomeNetwork) -> RouterCheck {
+        if let Some(result) = &self.router_check {
+            let current = match *result.borrow() {
+                Some((finished, _)) => finished.elapsed() < ROUTER_CHECK_TTL,
+                // Never a second check while one runs: a hung arp would leave a blocking-pool
+                // thread behind each time, and transcription shares that pool.
+                None => true,
+            };
+            if current {
+                return result.clone();
+            }
         }
-        let lookup = tokio::task::spawn_blocking(move || home.is_current());
-        let result = matches!(tokio::time::timeout(ROUTER_CHECK_TIMEOUT, lookup).await, Ok(Ok(true)));
-        self.last_router_check = Some((Instant::now(), result));
-        result
+        let (tx, rx) = watch::channel(None);
+        tokio::task::spawn_blocking(move || {
+            let is_home = home.is_current();
+            let _ = tx.send(Some((Instant::now(), is_home)));
+        });
+        self.router_check = Some(rx.clone());
+        rx
     }
 }
 
@@ -121,13 +153,39 @@ impl axum::serve::Listener for Gate {
 
     async fn accept(&mut self) -> (TcpStream, SocketAddr) {
         loop {
-            let (stream, peer) = axum::serve::Listener::accept(&mut self.listener).await;
-            let Some(home) = self.home else { return (stream, peer) };
-            let Ok(local) = stream.local_addr() else { continue };
-            let allowed = match home.judge(peer.ip(), local.ip()) {
-                Verdict::Allow => true,
-                Verdict::AllowIfHome => self.is_home(home).await,
-                Verdict::Refuse => false,
+            let (stream, peer, allowed) = tokio::select! {
+                (stream, peer) = axum::serve::Listener::accept(&mut self.listener) => {
+                    let Some(home) = self.home else { return (stream, peer) };
+                    let Ok(local) = stream.local_addr() else { continue };
+                    let allowed = match home.judge(peer.ip(), local.ip()) {
+                        Verdict::Allow => true,
+                        Verdict::Refuse => false,
+                        Verdict::AllowIfHome => {
+                            let mut check = self.router_check(home);
+                            let known = *check.borrow();
+                            match known {
+                                Some((_, is_home)) => is_home,
+                                None if self.waiting.len() >= MAX_WAITING => {
+                                    log::warn!("{peer} refused: {MAX_WAITING} connections already wait on the router check");
+                                    continue;
+                                }
+                                None => {
+                                    // A timeout refuses only this connection; the check runs on,
+                                    // and its real answer is the one cached for the next.
+                                    self.waiting.spawn(async move {
+                                        let answer =
+                                            tokio::time::timeout(ROUTER_CHECK_TIMEOUT, check.wait_for(Option::is_some)).await;
+                                        let is_home = matches!(answer, Ok(Ok(r)) if matches!(*r, Some((_, true))));
+                                        (stream, peer, is_home)
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    (stream, peer, allowed)
+                }
+                Some(Ok(waited)) = self.waiting.join_next() => waited,
             };
             if allowed {
                 return (stream, peer);
@@ -206,12 +264,37 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
     let (text, language) = if pcm.is_empty() {
         (String::new(), None)
     } else {
+        // axum drops this future when the client disconnects, but the blocking task
+        // still waits for the session and runs the clip. The token is per request so
+        // a drop can only stop its own runs, never another one. Parakeet models without a
+        // VAD head check it only when a run starts, so a run in progress goes to the end
+        // and a long clip stops at the next piece.
+        let token = CancelToken::new();
+        let _cancel_on_drop = CancelOnDrop(token.clone());
         let run = tokio::task::spawn_blocking(move || {
+            let run_started = Instant::now();
+            let mut runs = 0;
             // Locked per run, so short requests can go between the pieces of a long one.
-            transcribe_pieces(&pcm, |audio| {
-                state.session.lock().unwrap_or_else(PoisonError::into_inner).run(audio, &RunOptions::default())
-            })
+            let result = transcribe_pieces(&pcm, |audio| {
+                let mut session = state.session.lock().unwrap_or_else(PoisonError::into_inner);
+                if token.is_cancelled() {
+                    return Err(transcribe_cpp::Error::Aborted { message: "client left".into(), partial: None });
+                }
+                runs += 1;
+                session.set_cancel_token(&token);
+                let result = session.run(audio, &RunOptions::default());
+                session.clear_cancel_token();
+                result
+            });
+            if let Err(transcribe_cpp::Error::Aborted { .. }) = result {
+                log::info!(
+                    "client left; stopped {duration:.1}s of audio after {runs} runs in {:.2}s",
+                    run_started.elapsed().as_secs_f64()
+                );
+            }
+            result
         });
+        // An abort only comes back after the client left, and then nothing awaits it.
         match run.await {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Transcription failed: {e}")),
@@ -227,6 +310,16 @@ async fn transcribe(State(state): State<Shared>, headers: HeaderMap, mut multipa
                 .into_response()
         }
         _ => Json(json!({ "text": text })).into_response(),
+    }
+}
+
+/// Cancels a request's transcription when the handler future is dropped. After the
+/// last run returns the session no longer holds the token, so a late cancel is a no-op.
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
