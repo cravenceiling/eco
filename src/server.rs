@@ -619,6 +619,18 @@ mod tests {
         assert!(runs.windows(2).all(|w| w[0].end - 1 <= w[1].start && w[1].start < w[0].end));
     }
 
+    #[test]
+    fn a_run_that_fails_stops_the_pieces_after_it() {
+        // The request handler fails a run this way once its client has left.
+        let mut runs = 0;
+        let result = transcribe_pieces(&loud(500.0), |_| {
+            runs += 1;
+            Err(transcribe_cpp::Error::Aborted { message: "client left".into(), partial: None })
+        });
+        assert!(matches!(result, Err(transcribe_cpp::Error::Aborted { .. })));
+        assert_eq!(runs, 1);
+    }
+
     /// Loud audio of `len` seconds cut at 100.15 s, 210.15 s, 320.15 s and 430.15 s.
     fn loud(len: f64) -> Vec<f32> {
         let mut pcm = vec![0.3f32; seconds(len)];
